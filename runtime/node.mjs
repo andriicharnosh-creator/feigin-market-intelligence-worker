@@ -1,11 +1,9 @@
 import http from 'node:http';
-import worker from '../worker.js';
-
-const required = ['ANTHROPIC_KEY', 'MI_TRIGGER_TOKEN', 'MISSION_CONTROL_API_KEY'];
+import worker, {configurationIssues} from '../worker.js';
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   if (url.pathname === '/healthz' || url.pathname === '/readyz') {
-    const missing = required.filter(key => !process.env[key]?.trim());
+    const missing = configurationIssues(process.env);
     res.writeHead(url.pathname === '/readyz' && missing.length ? 503 : 200, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({ service: 'feigin-market-intelligence-worker', runtime: 'AWS_NODE', stage: process.env.FEIGIN_RUNTIME_STAGE || 'SHADOW', ready: !missing.length, missing }));
   }
