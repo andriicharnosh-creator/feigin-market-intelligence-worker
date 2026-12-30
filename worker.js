@@ -4,13 +4,36 @@
  * Co robi:
  *   1. Pobiera sygnały P1/P2 z ostatnich 24h z Mission Control API
  *   2. Generuje analizę przez Claude (Anthropic API)
- *   3. Wysyła dzienny digest email przez Resend
- *   4. Poniedziałki: wysyła tygodniowy raport zarządczy
+ *   3. Przygotowuje digest w kolejce PENDING_APPROVAL; nie wysyła poczty.
+ *   4. Poniedziałki: tygodniowy raport do zatwierdzenia.
  */
 
-const MISSION_CONTROL_API = 'https://feigin-mission-control-api-production.up.railway.app';
-const BRIEFING_API = `${MISSION_CONTROL_API}/api/briefing`;
-const MI_API = `${MISSION_CONTROL_API}/api/market-intelligence`;
+// Server-owned configuration only. No fallback to a historical deployment.
+// An allowed origin is a configuration gate, not evidence that these API
+// contracts are active or authorized in AWS. Verify before enabling a worker.
+function approvedOrigin(env) {
+  const value = env.FEIGIN_MI_API_ORIGIN;
+  if (typeof value !== 'string' || value !== value.trim() || !value) throw new Error('MI_DESTINATION_REQUIRED');
+  let url;
+  try { url = new URL(value); } catch { throw new Error('MI_DESTINATION_DENIED'); }
+  if (url.protocol !== 'https:' || !url.hostname.endsWith('.feiginelectric.tech') ||
+      url.username || url.password || url.port || url.search || url.hash ||
+      url.pathname !== '/' || !(value === url.origin || value === url.origin + '/')) {
+    throw new Error('MI_DESTINATION_DENIED');
+  }
+  return url.origin;
+}
+export function configurationIssues(env) {
+  const missing = ['ANTHROPIC_KEY', 'MI_TRIGGER_TOKEN', 'MISSION_CONTROL_API_KEY'].filter(key => typeof env[key] !== 'string' || !env[key].trim());
+  try { approvedOrigin(env); } catch { missing.push('FEIGIN_MI_API_ORIGIN'); }
+  return missing;
+}
+async function internalRequest(env, path, options = {}) {
+  const origin = approvedOrigin(env);
+  if (typeof env.MISSION_CONTROL_API_KEY !== 'string' || !env.MISSION_CONTROL_API_KEY.trim()) throw new Error('MI_API_KEY_REQUIRED');
+  return fetch(origin + path, { ...options, redirect:'error',
+    headers: { ...options.headers, Authorization: 'Bearer ' + env.MISSION_CONTROL_API_KEY } });
+}
 
 // Źródła do monitorowania
 const SOURCES = [
@@ -57,24 +80,24 @@ async function retrievePublicSources() {
       if (body.length < 100) continue;
       retrieved.push({ id: retrieved.length + 1, url: finalUrl.toString(), name: source.name, retrieved_at: new Date().toISOString(), text: body });
     } catch (error) {
-      console.warn('[MI] Source unavailable:', source.name, String(error?.message || error));
+      console.warn('[MI] Source unavailable:', source.name);
     }
   }
-  return retrieved;
+  return { documents: retrieved, sources: { expected: SOURCES.length, checked:SOURCES.length, retrieved: retrieved.length, unavailable: SOURCES.length - retrieved.length, not_checked:0 } };
 }
 
 
 export default {
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runMarketIntelligence(env));
+    ctx.waitUntil(runMarketIntelligence(env).then(result => console.log('[MI] Scheduled receipt:', JSON.stringify(result))));
   },
   async fetch(request, env) {
     if (request.method === 'POST') {
       if (!isAuthorizedTrigger(request, env)) {
         return new Response('Unauthorized', { status: 401 });
       }
-      await runMarketIntelligence(env);
-      return new Response('Market Intelligence analysis triggered; outbound remains pending approval', { status: 202 });
+      const result = await runMarketIntelligence(env);
+      return Response.json(result, { status: result.status === 'COMPLETE' ? 202 : result.status === 'PARTIAL' ? 207 : 503 });
     }
     return new Response('Feigin Market Intelligence Worker', { status: 200 });
   }
@@ -86,31 +109,48 @@ export function isAuthorizedTrigger(request, env) {
   return Boolean(expected) && actual === expected;
 }
 
+function unavailable(reason, sources = { expected: SOURCES.length, checked:0, retrieved:0, unavailable:0, not_checked:SOURCES.length }) {
+  return { status:'UNAVAILABLE', reason, signal_result:'UNKNOWN', sources, signals:{ accepted:0, saved:0, failed:0, rejected:0 }, approval_state:'NOT_REQUESTED' };
+}
 async function runMarketIntelligence(env) {
+  const missing = configurationIssues(env);
+  if (missing.length) {
+    const result = unavailable('CONFIGURATION_UNAVAILABLE');
+    console.warn('[MI] Configuration unavailable:', missing.join(','));
+    return { ...result, missing };
+  }
   const now = new Date();
   const isMonday = now.getUTCDay() === 1;
   const dateStr = now.toLocaleDateString('pl-PL', { timeZone: 'Europe/Warsaw' });
 
-  console.log(`[MI] Start: ${dateStr}, Monday: ${isMonday}`);
+  // Qualify current destination read paths before spending on the model or
+  // writing any signals. A failed read is not an empty source or successful run.
+  let existingSignals, brief;
+  try { existingSignals = await fetchExistingSignals(env); }
+  catch { return unavailable('EXISTING_SIGNALS_UNAVAILABLE'); }
+  try { brief = await fetchDailyBrief(env); }
+  catch { return unavailable('BRIEF_UNAVAILABLE'); }
 
+  const scan = await scanSourcesWithClaude(env, SEARCH_QUERIES);
+  if (scan.status === 'UNAVAILABLE') {
+    console.warn('[MI] Scan unavailable:', scan.reason);
+    return unavailable(scan.reason, scan.sources);
+  }
+
+  const savedSignals = await saveSignals(env, scan.accepted);
+  const failed = scan.accepted.length - savedSignals.length;
+  const status = scan.status === 'PARTIAL' || failed ? 'PARTIAL' : 'COMPLETE';
+  const result = {
+    status,
+    signal_result: status === 'PARTIAL' ? 'UNKNOWN' : savedSignals.length ? 'SIGNALS_FOUND' : 'NO_NEW_SIGNALS',
+    sources:scan.sources,
+    signals:{ accepted:scan.accepted.length, saved:savedSignals.length, failed, rejected:scan.rejected },
+    approval_state:'NOT_REQUESTED'
+  };
+  if (status === 'PARTIAL') result.reason = failed ? 'SIGNAL_SAVE_PARTIAL' : scan.reason;
+  const allSignals = [...existingSignals, ...savedSignals];
+  const emailHtml = generateDigestEmail(allSignals, brief, dateStr, isMonday, result);
   try {
-    // 1. Pobierz istniejące sygnały P1 z API
-    const existingSignals = await fetchExistingSignals(env);
-    
-    // 2. Skanuj źródła przez Claude
-    const newSignals = await scanSourcesWithClaude(env, SEARCH_QUERIES);
-    
-    // 3. Zapisz nowe sygnały do API
-    const savedSignals = await saveSignals(env, newSignals);
-    
-    // 4. Pobierz brief dzienny
-    const brief = await fetchDailyBrief();
-
-    // 5. Generuj digest email
-    const allSignals = [...existingSignals, ...savedSignals];
-    const emailHtml = generateDigestEmail(allSignals, brief, dateStr, isMonday);
-
-    // 6. Utwórz element kolejki approval; bez bezpośredniej wysyłki.
     await queueEmailApproval(env, {
       to: 'a.charnosh@feiginelectric.com',
       cc: ['g.przewozny@feiginelectric.com'],
@@ -119,26 +159,19 @@ async function runMarketIntelligence(env) {
         : `📡 Daily Market Intelligence — ${dateStr}`,
       html: emailHtml,
     });
-
-    console.log(`[MI] Done. New signals: ${savedSignals.length}, Total P1: ${allSignals.filter(s=>s.priority==='P1').length}`);
-  } catch (e) {
-    console.error('[MI] Error:', e.message);
-    // Błędy również trafiają do kolejki; worker nie wysyła autonomicznie.
-    await queueEmailApproval(env, {
-      to: 'a.charnosh@feiginelectric.com',
-      subject: `⚠️ MI Worker Error — ${dateStr}`,
-      html: `<p>Market Intelligence Worker napotkał błąd: ${e.message}</p>`,
-    });
+  } catch {
+    // A lost response can mean a pending item was created. Never retry
+    // automatically or claim delivery from an uncertain receipt.
+    console.warn('[MI] Approval acknowledgement unavailable');
+    return { ...result, status:'PARTIAL', reason:'APPROVAL_ACK_UNVERIFIED', signal_result:'UNKNOWN', approval_state:'UNKNOWN' };
   }
+  console.log('[MI] Scan:', JSON.stringify({ status:result.status, sources:result.sources, signals:result.signals }));
+  return { ...result, approval_state:'PENDING_APPROVAL' };
 }
 
 async function scanSourcesWithClaude(env, queries) {
-  if (!env.ANTHROPIC_KEY) return [];
-  const documents = await retrievePublicSources();
-  if (!documents.length) {
-    console.warn('[MI] No verified retrieved documents; no new signals');
-    return [];
-  }
+  const { documents, sources } = await retrievePublicSources();
+  if (!documents.length) return { status:'UNAVAILABLE', reason:'PUBLIC_SOURCES_UNAVAILABLE', sources };
 
   const prompt = `Jesteś analitykiem FEIGIN AI. Analizuj WYŁĄCZNIE dostarczone, faktycznie pobrane dokumenty.
 Priorytet: pytania i nierozwiązane problemy klienta (problem_first).
@@ -161,11 +194,14 @@ ${documents.map(d => JSON.stringify(d)).join('\n')}`;
     });
     if (!response.ok) throw new Error('Model request failed: ' + response.status);
     const data = await response.json();
-    const raw = String(data.content?.[0]?.text || '[]').replace(/```json\n?|```/g, '').trim();
+    if (data.stop_reason === 'max_tokens') throw new Error('Model response truncated');
+    if (typeof data.content?.[0]?.text !== 'string' || !data.content[0].text.trim()) throw new Error('Model response missing text');
+    const raw = data.content[0].text.replace(/```json\n?|```/g, '').trim();
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) throw new Error('Expected JSON array');
     const accepted = [];
     for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
       const doc = documents.find(d => d.id === item.source_id);
       const quote = String(item.evidence_quote || '').trim().replace(/\s+/g, ' ');
       if (!doc || quote.length < 24 || !doc.text.includes(quote)) continue;
@@ -185,46 +221,53 @@ ${documents.map(d => JSON.stringify(d)).join('\n')}`;
         duplicate_key: [doc.url, quote.toLowerCase()].join('|').slice(0, 400),
       });
     }
-    return accepted;
-  } catch (error) {
-    console.error('[MI] Verified source scan failed:', error.message);
-    return [];
+    const rejected = parsed.length - accepted.length;
+    return { status: sources.unavailable || rejected ? 'PARTIAL' : 'COMPLETE',
+      reason: sources.unavailable ? 'PUBLIC_SOURCES_PARTIAL' : rejected ? 'CANDIDATES_REJECTED' : undefined,
+      sources, rejected, accepted };
+  } catch {
+    console.warn('[MI] Verified source scan failed');
+    return { status:'UNAVAILABLE', reason:'MODEL_SCAN_UNAVAILABLE', sources };
   }
 }
 
 async function fetchExistingSignals(env) {
-  try {
-    const r = await fetch(`${MI_API}/signals?status=NEW&limit=20`);
-    if (!r.ok) return [];
-    return await r.json();
-  } catch { return []; }
+  const r = await internalRequest(env,'/api/market-intelligence/signals?status=NEW&limit=20');
+  if (!r.ok) throw new Error('MI_EXISTING_SIGNALS_UNAVAILABLE');
+  const records = await r.json();
+  if (!Array.isArray(records) || records.some(s=>!s || typeof s !== 'object' || Array.isArray(s))) throw new Error('MI_EXISTING_SIGNALS_INVALID');
+  return records;
 }
 
 async function saveSignals(env, signals) {
   const saved = [];
   for (const signal of signals) {
     try {
-      const r = await fetch(`${MI_API}/signals`, {
+      const r = await internalRequest(env,'/api/market-intelligence/signals', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(signal),
       });
-      if (r.ok) saved.push(await r.json());
-    } catch (e) {
-      console.error('[MI] Save signal error:', e.message);
+      if (r.ok) {
+        const record = await r.json();
+        if (record && typeof record === 'object' && !Array.isArray(record)) saved.push(record);
+      }
+    } catch {
+      console.warn('[MI] Signal save unverified');
     }
   }
   return saved;
 }
 
-async function fetchDailyBrief() {
-  try {
-    const r = await fetch(BRIEFING_API, { cache: 'no-store' });
-    return r.ok ? await r.json() : null;
-  } catch { return null; }
+async function fetchDailyBrief(env) {
+  const r = await internalRequest(env,'/api/briefing', { cache:'no-store' });
+  if (!r.ok) throw new Error('MI_BRIEF_UNAVAILABLE');
+  const brief = await r.json();
+  if (!brief || typeof brief.date !== 'string' || !Array.isArray(brief.priorities) || brief.priorities.some(p=>!p || typeof p.text!=='string')) throw new Error('MI_BRIEF_INVALID');
+  return brief;
 }
 
-function generateDigestEmail(signals, brief, dateStr, isWeekly) {
+function generateDigestEmail(signals, brief, dateStr, isWeekly, receipt) {
   const p1 = signals.filter(s => s.priority === 'P1');
   const p2 = signals.filter(s => s.priority === 'P2');
   const p3 = signals.filter(s => s.priority === 'P3');
@@ -254,6 +297,7 @@ function generateDigestEmail(signals, brief, dateStr, isWeekly) {
   </div>
 
   <div style="padding:20px 28px">
+    <p>Stan skanu: <strong>${receipt.status}</strong> · źródła ${receipt.sources.retrieved}/${receipt.sources.expected} · wynik ${receipt.signal_result} · zapisy potwierdzone ${receipt.signals.saved}/${receipt.signals.accepted}. Nie oznacza braku sygnałów poza tym zakresem.</p>
     <!-- KPI -->
     <div style="display:flex;gap:12px;margin-bottom:24px;flex-wrap:wrap">
       <div style="background:#fff5f5;border:1px solid #fcc;padding:12px 16px;border-radius:6px;text-align:center;min-width:100px">
@@ -294,7 +338,6 @@ function generateDigestEmail(signals, brief, dateStr, isWeekly) {
     ${signalHtml(p3, '#15803d')}` : ''}
 
     <div style="margin-top:28px;padding-top:16px;border-top:1px solid #eee;font-size:11px;color:#aaa">
-      <a href="https://feigin-dashboard-production.up.railway.app" style="color:#cc0000;font-weight:600">→ Otwórz Dashboard</a> ·
       Generowane automatycznie przez Feigin MI Worker ·
       ${dateStr}
     </div>
@@ -314,12 +357,9 @@ export async function queueEmailApproval(env, { to, cc, subject, html }) {
     html
   };
   if (cc?.length) body.cc = cc;
-  const r = await fetch(`${MI_API}/outbound-approvals`, {
+  const r = await internalRequest(env,'/api/market-intelligence/outbound-approvals', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(env.MISSION_CONTROL_API_KEY ? { 'Authorization': `Bearer ${env.MISSION_CONTROL_API_KEY}` } : {})
-    },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
   if (!r.ok) throw new Error(`approval queue rejected item: ${r.status}`);
